@@ -415,6 +415,7 @@
 
 - **ack** [perl, --help]: Vendored `ack` 3.8.1 grep tool (full Perl distribution).
 - **backup-gog** [bash, -h]: Back up the owned GOG library with lgogdownloader to a NAS directory; `-s` reports missing/bad files, `-l` lists matching games, `-r` repairs corrupt files, `-L` runs the browser login. **DESTRUCTIVE** (writes to the destination; `-n` dry-runs).
+- **backup-humble** [bash, -h]: Back up the owned Humble Bundle library with hbd, one directory per platform; `-s` verifies without downloading, `-L` stores the session cookie in the Keychain. **DESTRUCTIVE** (writes to the destination; `-n` dry-runs).
 - **beep** [sh, none]: `printf '\a'`.
 - **bgrm** [sh, -h]: Move-aside then background-rm of paths. **DESTRUCTIVE**.
 - **cargo-install** [sh, none]: `cargo install` wrapper using cargo-update if present.

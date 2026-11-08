@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+#
+# backup-humble - back up the owned Humble Bundle library with hbd.
+#
+# Usage: backup-humble [options] [PLATFORM..]
+#
+# Download new and updated files from the Humble Bundle library into one
+# directory per platform under the destination, which must already exist.
+# Replaced files are kept, renamed with the date of the old version. The
+# session cookie comes from the macOS Keychain (see -L) or, elsewhere, from
+# $HUMBLE_SESSION_AUTH. A platform that fails does not stop the others.
+#
+# PLATFORM is one of: android ebook windows audio mac linux other video asmjs
+# (default: all of them).
+#
+# Layout under DIR:
+#     PLATFORM/BUNDLE/PRODUCT/FILE    downloaded files
+#     PLATFORM/.cache.json            hbd's record of what was downloaded
+#
+# Options:
+#     -d DIR      Destination directory (default: /Volumes/Backups/Purchases/Collections/Humble)
+#     -c          Verify the size and hash of every file after downloading (slow)
+#     -s          Verify files without downloading
+#     -L          Store the session cookie in the Keychain, then exit. Copy the
+#                 value of the _simpleauth_sess cookie from a logged-in
+#                 humblebundle.com session in your browser
+#     -n          Dry run, don't actually do anything
+#     -v          Show the commands run. Repeat to pass -v (debug logging) to hbd
+#     -q          Suppress progress messages
+#     -h          Show this help message
+
+set -euo pipefail
+
+# Exit with error on bash <4.0
+if [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+    echo "Error: Bash version 4.0 or higher is required." >&2
+    exit 1
+fi
+
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/${BASH_SOURCE[0]##*/}.XXXXXX")
+# Clean up after ourselves
+trap 'rm -rf "$tmpdir"' EXIT
+# Ensure we leave no child processes behind on interruption or termination
+trap 'trap - INT; kill -INT $$ &>/dev/null' INT
+trap 'trap - TERM; kill -TERM -- -$$ &>/dev/null; kill -TERM $$ &>/dev/null' TERM
+
+all_platforms=(android ebook windows audio mac linux other video asmjs)
+keychain_service=humble-session-auth
+cookie_file=
+
+show_help() {
+    sed -n '/^# Usage:/,/^# *-h /p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+process_arguments() {
+    dest=/Volumes/Backups/Purchases/Collections/Humble
+    verify=0
+    status=0
+    login=0
+    dry_run=0
+    verbosity=0
+
+    local opt
+    while getopts "d:csLnvqh" opt; do
+        case "$opt" in
+            d)
+                dest=$OPTARG
+                ;;
+            c)
+                verify=1
+                ;;
+            s)
+                status=1
+                ;;
+            L)
+                login=1
+                ;;
+            n)
+                dry_run=1
+                ;;
+            v)
+                verbosity=$((verbosity + 1))
+                ;;
+            q)
+                verbosity=$((verbosity - 1))
+                ;;
+            h)
+                show_help
+                exit 0
+                ;;
+            \?)
+                echo "Unknown option: -$OPTARG" >&2
+                show_help >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+msg() {
+    fmt="$1"
+    if [ $# -gt 1 ]; then
+        shift
+    fi
+    # shellcheck disable=SC2059
+    printf -- "$fmt\n" "$@" >&2
+}
+
+msg_color() {
+    local color=$1
+    shift
+    local msg=$1
+    shift
+    # shellcheck disable=SC2059
+    if [ -n "${NO_COLOR:-}" ] || { [ -z "${COLOR:-}" ] && ! [ -t 1 ]; }; then
+        printf -- "${msg}\n" "$@" >&2
+        return
+    else
+        printf -- "\033[${color}m${msg}\033[0m\n" "$@" >&2
+    fi
+}
+
+msg_yellow() {
+    msg_color '33' "$@"
+}
+
+msg_red() {
+    msg_color '31' "$@"
+}
+
+msg_blue() {
+    msg_color '34' "$@"
+}
+
+msg_green() {
+    msg_color '32' "$@"
+}
+
+msg_info() {
+    if [ "${verbosity:-0}" -ge 0 ]; then
+        msg_blue "$@"
+    fi
+}
+
+die() {
+    msg_red "$@"
+    exit 1
+}
+
+printcmd() {
+    printf '%q ' "$@"
+}
+
+run() {
+    if [ "${dry_run:-0}" = "1" ] || [ "${verbosity:-0}" -gt 0 ]; then
+        printf '❯ %s\n' "$(printcmd "$@")" >&2
+    fi
+    if [ "${dry_run:-0}" != "1" ]; then
+        "$@" || return $?
+    fi
+}
+
+store_session() {
+    local value
+
+    if ! command -v security >/dev/null; then
+        die "-L needs the macOS Keychain; set HUMBLE_SESSION_AUTH instead"
+    fi
+    read -r -s -p "Value of the _simpleauth_sess cookie: " value
+    echo >&2
+    if [ -z "$value" ]; then
+        die "No value given"
+    fi
+    security add-generic-password -U -a "$USER" -s "$keychain_service" -w "$value"
+    msg_green "Stored the session cookie in the Keychain"
+}
+
+load_session() {
+    if [ -n "${HUMBLE_SESSION_AUTH:-}" ]; then
+        session=$HUMBLE_SESSION_AUTH
+    elif command -v security >/dev/null; then
+        session=$(security find-generic-password -a "$USER" -s "$keychain_service" -w 2>/dev/null) ||
+            die "No session cookie in the Keychain. Run: ${0##*/} -L"
+    else
+        die "Set HUMBLE_SESSION_AUTH to the _simpleauth_sess cookie value"
+    fi
+}
+
+# The cookie goes through a private file and curl's stdin config so it never
+# appears in a process listing.
+check_session() {
+    local page=$tmpdir/library.html
+
+    printf 'header = "Cookie: _simpleauth_sess=%s"\n' "$session" |
+        curl -sS -K - -o "$page" https://www.humblebundle.com/home/library
+    if ! grep user-home-json-data "$page" >/dev/null; then
+        die "The Humble session is invalid or expired. Run: ${0##*/} -L"
+    fi
+
+    cookie_file=$tmpdir/cookie
+    (
+        umask 077
+        printf '_simpleauth_sess=%s' "$session" >"$cookie_file"
+    )
+}
+
+backup_platform() {
+    local platform=$1
+    local lib=$dest/$platform
+    local dargs=(download -c "$cookie_file" -u -p "$platform" -l "$lib")
+    local vargs=(verify -l "$lib")
+
+    if [ "$verbosity" -gt 1 ]; then
+        dargs+=(-v)
+    fi
+
+    if [ "$status" -eq 1 ]; then
+        run hbd "${vargs[@]}"
+        return
+    fi
+
+    msg_info "Backing up %s.." "$platform"
+    run hbd "${dargs[@]}"
+    if [ "$verify" -eq 1 ]; then
+        msg_info "Verifying %s.." "$platform"
+        run hbd "${vargs[@]}"
+    fi
+}
+
+main() {
+    process_arguments "$@"
+    shift $((OPTIND - 1))
+
+    local platforms=("$@")
+    local platform
+    local ret
+    local failed=()
+
+    if [ "$login" -eq 1 ]; then
+        store_session
+        exit 0
+    fi
+
+    if ! command -v hbd >/dev/null; then
+        die "hbd not found. Install: uv tool install git+https://github.com/timsleeper/humble-dl"
+    fi
+    if [ ! -d "$dest" ]; then
+        die "Destination does not exist: $dest (is the share mounted? create the directory first)"
+    fi
+
+    if [ ${#platforms[@]} -eq 0 ]; then
+        platforms=("${all_platforms[@]}")
+    fi
+    for platform in "${platforms[@]}"; do
+        case " ${all_platforms[*]} " in
+            *" $platform "*) ;;
+            *)
+                die "Unknown platform: $platform (one of: ${all_platforms[*]})"
+                ;;
+        esac
+    done
+
+    if [ "$status" -eq 0 ]; then
+        load_session
+        check_session
+    fi
+
+    for platform in "${platforms[@]}"; do
+        ret=0
+        backup_platform "$platform" || ret=$?
+        if [ "$ret" -ne 0 ]; then
+            msg_red "%s failed (exit %d)" "$platform" "$ret"
+            failed+=("$platform")
+        fi
+    done
+
+    if [ ${#failed[@]} -gt 0 ]; then
+        die "Failed: ${failed[*]}"
+    fi
+    msg_green "Done"
+}
+
+main "$@"
