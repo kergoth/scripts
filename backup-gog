@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+#
+# backup-gog - back up the owned GOG library with lgogdownloader.
+#
+# Usage: backup-gog [options] [GAME_REGEX]
+#
+# Download the installers and extras for the owned GOG library into the
+# destination directory, which must already exist. The first run needs a
+# browser login (-L); the saved token then refreshes itself on later runs.
+#
+# GAME_REGEX limits the run to games whose slug matches. The slug is GOG's
+# lowercase underscore name, as in the store URL, not the title: "moto_racer",
+# not "Moto Racer". The match is a case-sensitive Perl regex that is not
+# anchored, so moto_racer also matches moto_racer_2. Examples:
+#     backup-gog -n moto_racer        Moto Racer and its sequels
+#     backup-gog '^moto_racer$'       only the first game
+#     backup-gog '^(a|b)_'            games starting with "a_" or "b_"
+#
+# Layout under DIR, one directory per game:
+#     GAME/                    installers, changelog, icon, logo, JSON metadata
+#     GAME/extras/             extras (manuals, soundtracks, wallpapers)
+#     GAME/patches/            patches
+#     GAME/languagepacks/      language packs
+#     GAME/dlc/DLC/            a DLC's installers and metadata
+#
+# Options:
+#     -d DIR      Destination directory (default: /Volumes/External/Backups/Purchases/Collections/GOG)
+#     -p PLAT     Platforms: w (Windows), m (Mac), l (Linux) or all. Join several
+#                 with +, e.g. w+l (default: w)
+#     -i LIST     What to fetch, as a comma-separated list; the results are
+#                 combined (default: all). Values:
+#                     installers (i), extras (e), patches (p), languagepacks (l)
+#                     basegame (b), dlc (d)
+#                 Prefix b or d to a type to limit it to the base game or the
+#                 DLC: bi, be, bp, bl, di, de, dp, dl. Examples:
+#                     -i installers,extras    installers and extras, no patches
+#                     -i bi,de                base game installers, DLC extras
+#     -c          Hash every file to verify it, after a download or with -s (slow)
+#     -s          Report files that are missing or bad, without downloading
+#     -l          List the games GAME_REGEX matches, then exit. A trailing [N]
+#                 is the number of updates GOG has flagged for that game
+#     -r          Repair files that fail their checksum, instead of downloading
+#     -L          Log in through the browser, then exit
+#     -n          Dry run, don't actually do anything
+#     -v          Show the commands run. Repeat for more: -vv passes
+#                 --verbosity 1 to lgogdownloader (adds a line per file
+#                 started), -vvv passes 2 (adds why files are skipped)
+#     -q          Summary output only (--verbosity -1 for lgogdownloader)
+#     -h          Show this help message
+
+set -euo pipefail
+
+# Exit with error on bash <4.0
+if [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+    echo "Error: Bash version 4.0 or higher is required." >&2
+    exit 1
+fi
+
+# Ensure we leave no child processes behind on interruption or termination
+trap 'trap - INT; kill -INT $$ &>/dev/null' INT
+trap 'trap - TERM; kill -TERM -- -$$ &>/dev/null; kill -TERM $$ &>/dev/null' TERM
+
+show_help() {
+    sed -n '/^# Usage:/,/^# *-h /p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+process_arguments() {
+    dest=/Volumes/External/Backups/Purchases/Collections/GOG
+    platform=w
+    include=all
+    verify=0
+    status=0
+    list=0
+    repair=0
+    login=0
+    dry_run=0
+    verbosity=0
+
+    local opt
+    while getopts "d:p:i:csrlLnvqh" opt; do
+        case "$opt" in
+            d)
+                dest=$OPTARG
+                ;;
+            p)
+                platform=$OPTARG
+                ;;
+            i)
+                include=$OPTARG
+                ;;
+            c)
+                verify=1
+                ;;
+            s)
+                status=1
+                ;;
+            r)
+                repair=1
+                ;;
+            l)
+                list=1
+                ;;
+            L)
+                login=1
+                ;;
+            n)
+                dry_run=1
+                ;;
+            v)
+                verbosity=$((verbosity + 1))
+                ;;
+            q)
+                verbosity=$((verbosity - 1))
+                ;;
+            h)
+                show_help
+                exit 0
+                ;;
+            \?)
+                echo "Unknown option: -$OPTARG" >&2
+                show_help >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+msg() {
+    fmt="$1"
+    if [ $# -gt 1 ]; then
+        shift
+    fi
+    # shellcheck disable=SC2059
+    printf -- "$fmt\n" "$@" >&2
+}
+
+msg_color() {
+    local color=$1
+    shift
+    local msg=$1
+    shift
+    # shellcheck disable=SC2059
+    if [ -n "${NO_COLOR:-}" ] || { [ -z "${COLOR:-}" ] && ! [ -t 1 ]; }; then
+        printf -- "${msg}\n" "$@" >&2
+        return
+    else
+        printf -- "\033[${color}m${msg}\033[0m\n" "$@" >&2
+    fi
+}
+
+msg_yellow() {
+    msg_color '33' "$@"
+}
+
+msg_red() {
+    msg_color '31' "$@"
+}
+
+msg_blue() {
+    msg_color '34' "$@"
+}
+
+msg_green() {
+    msg_color '32' "$@"
+}
+
+msg_verbose() {
+    if [ "${verbosity:-0}" -gt 0 ]; then
+        msg_yellow "$@"
+    fi
+}
+
+die() {
+    msg_red "$@"
+    exit 1
+}
+
+printcmd() {
+    printf '%q ' "$@"
+}
+
+run() {
+    if [ "${dry_run:-0}" = "1" ] || [ "${verbosity:-0}" -gt 0 ]; then
+        printf '❯ %s\n' "$(printcmd "$@")" >&2
+    fi
+    if [ "${dry_run:-0}" != "1" ]; then
+        "$@" || return $?
+    fi
+}
+
+find_lgogdownloader() {
+    if command -v lgogdownloader >/dev/null; then
+        lgog=(lgogdownloader)
+    elif command -v nix >/dev/null; then
+        lgog=(nix run 'nixpkgs#lgogdownloader' --)
+    else
+        die "lgogdownloader not found, and nix is unavailable to run it"
+    fi
+}
+
+check_login() {
+    local out
+
+    # Checking the status also refreshes an expired access token.
+    out=$("${lgog[@]}" --check-login-status 2>&1 || true)
+    if ! grep "Logged in" <<<"$out" >/dev/null; then
+        die "Not logged in to GOG. Run: ${0##*/} -L"
+    fi
+}
+
+list_games() {
+    local largs=(--list --no-color)
+    local out
+
+    if [ -n "$game" ]; then
+        largs+=(--game "$game")
+    fi
+
+    out=$("${lgog[@]}" "${largs[@]}" 2>/dev/null)
+    if [ -z "$out" ]; then
+        die "No games match${game:+ \"$game\"}"
+    fi
+    printf '%s\n' "$out"
+    msg_verbose "%d games" "$(wc -l <<<"$out")"
+}
+
+report_status() {
+    local out
+    local bad
+    local sargs=(--status --no-color --platform "$platform" --include "$include" --language en --directory "$dest")
+
+    if [ -n "$game" ]; then
+        sargs+=(--game "$game")
+    fi
+    if [ "$verify" -eq 1 ]; then
+        sargs+=(--no-fast-status-check)
+    fi
+
+    out=$("${lgog[@]}" "${sargs[@]}" 2>/dev/null)
+    bad=$(grep -v '^OK ' <<<"$out" || true)
+    if [ -n "$bad" ]; then
+        msg_red "Files not OK (ND: missing, FS/MD5: bad; run a download or -r):"
+        printf '%s\n' "$bad" >&2
+        awk '{n[$1]++} END {for (c in n) printf "%s: %d\n", c, n[c]}' <<<"$bad" >&2
+        return 1
+    fi
+    msg_green "All files OK"
+}
+
+main() {
+    process_arguments "$@"
+    shift $((OPTIND - 1))
+
+    game=${1:-}
+
+    find_lgogdownloader
+
+    if [ "$login" -eq 1 ]; then
+        run "${lgog[@]}" --browser-login
+        exit 0
+    fi
+
+    check_login
+
+    lverb=$verbosity
+    if [ "$lverb" -gt 0 ]; then
+        lverb=$((lverb - 1))
+    fi
+    if [ "$lverb" -lt -1 ]; then
+        lverb=-1
+    elif [ "$lverb" -gt 2 ]; then
+        lverb=2
+    fi
+
+    if [ "$list" -eq 1 ]; then
+        list_games
+        exit 0
+    fi
+
+    if [ ! -d "$dest" ]; then
+        die "Destination does not exist: $dest (is the share mounted? create the directory first)"
+    fi
+
+    args=(--platform "$platform" --include "$include" --language en --directory "$dest")
+    if [ -n "$game" ]; then
+        args+=(--game "$game")
+    fi
+    save_args=(--save-changelogs --save-serials --save-icon --save-logo --save-product-json --save-game-details-json)
+
+    if [ "$status" -eq 1 ]; then
+        if [ "$repair" -eq 1 ]; then
+            die "-s and -r cannot be combined"
+        fi
+        report_status
+        exit $?
+    fi
+
+    if [ "$repair" -eq 1 ]; then
+        run "${lgog[@]}" --repair --verbosity "$lverb" "${args[@]}"
+    else
+        msg_blue "Backing up GOG (platform: %s) to %s" "$platform" "$dest"
+        run "${lgog[@]}" --download --check-free-space --verbosity "$lverb" "${save_args[@]}" "${args[@]}"
+    fi
+
+    if [ "$verify" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
+        msg_blue "Verifying files.."
+        report_status
+    fi
+}
+
+main "$@"
