@@ -13,6 +13,7 @@ import plistlib
 import re
 import sqlite3
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,8 @@ DEFAULT_DB = (
 )
 INVISIBLE = "\u200e\u200f\u200b\u2060\ufeff"
 SECTION_RE = re.compile(r"^[—–-]+\s+(.*?)\s+[—–-]+$")
+# Safari stores the Cocoa reference date (2001-01-01, local time) for tabs never viewed.
+UNSET_VIEWED_BEFORE = datetime(2001, 1, 2, tzinfo=timezone.utc)
 PLACEHOLDER_PREFIXES = ("favorites://", "topsites://")
 
 
@@ -83,6 +86,8 @@ def read_groups(db_path):
         viewed = load_plist(extra).get("DateLastViewed")
         if isinstance(viewed, datetime):
             viewed = viewed.replace(tzinfo=timezone.utc)
+            if viewed < UNSET_VIEWED_BEFORE:
+                viewed = None
         groups[parent]["tabs"].append(
             {"title": clean_title(title), "url": url, "last_viewed": viewed}
         )
@@ -113,6 +118,26 @@ def latest_viewed(tabs):
     return max(dates) if dates else None
 
 
+def section_tabs(section):
+    return section["tabs"] + [t for g in section["groups"] for t in g["tabs"]]
+
+
+def summarize(sections, show_viewed):
+    tabs = [t for s in sections for t in section_tabs(s)]
+    counts = Counter(t["url"] for t in tabs)
+    summary = {
+        "sections": sum(1 for s in sections if s["title"]),
+        "groups": sum(len(s["groups"]) for s in sections),
+        "tabs": len(tabs),
+        "duplicate_urls": sum(1 for n in counts.values() if n > 1),
+    }
+    if show_viewed:
+        dates = [t["last_viewed"] for t in tabs if t["last_viewed"]]
+        summary["oldest_viewed"] = min(dates).date().isoformat() if dates else None
+        summary["newest_viewed"] = max(dates).date().isoformat() if dates else None
+    return summary
+
+
 def md_label(text):
     return re.sub(r"([\\\[\]])", r"\\\1", text)
 
@@ -130,9 +155,15 @@ def md_tab(tab, show_viewed):
 
 
 def render_markdown(sections, show_viewed):
-    lines = ["# Safari tab groups", ""]
+    summary = summarize(sections, show_viewed)
+    lines = ["---"]
+    lines.extend(f"{key}: {'null' if val is None else val}" for key, val in summary.items())
+    lines.extend(["---", "", "# Safari tab groups", ""])
     for section in sections:
-        lines.append(f"## {section['title'] or 'Unsectioned'}")
+        name = section["title"] or "Unsectioned"
+        lines.append(
+            f"## {name} ({len(section['groups'])} groups, {len(section_tabs(section))} tabs)"
+        )
         lines.append("")
         if section["tabs"]:
             lines.extend(md_tab(t, show_viewed) for t in section["tabs"])
@@ -167,9 +198,12 @@ def render_json(sections, show_viewed):
 
     doc = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "summary": summarize(sections, show_viewed),
         "sections": [
             {
                 "title": s["title"],
+                "group_count": len(s["groups"]),
+                "tab_count": len(section_tabs(s)),
                 "tabs": [tab_json(t) for t in s["tabs"]],
                 "groups": [
                     group_json(g)
