@@ -206,7 +206,7 @@
 - **tmux-toggle-float** [sh, none]: Toggle a tmux floating window via the float plugin.
 - **tmx** [sh, -h]: Create/list/kill tmux session groups.
 
-## macOS-only (`osx-*`, `darkmode`, `cleaneject`, `mkalias`, `mdfind-all`, `cd-rip`, `cdr2iso`, `cue-rip`, `bin2iso`, `bmaptool-sd`, `ddimage-sd`, `download-ted-talk`, `duti-*`, `firefox-*`, `get-webloc-url`, `icns-to-png`, `list-mac-apps`, `metadate`, `new-webloc`, `recreate-iso`, `safari-webapp-cache-clean`, `setfiledate`, `setfile-create-date`, `creationdate`)
+## macOS-only (`osx-*`, `darkmode`, `cleaneject`, `mkalias`, `mdfind-all`, `cd-rip`, `cdr2iso`, `cue-rip`, `bin2iso`, `bmaptool-sd`, `ddimage-sd`, `download-ted-talk`, `duti-*`, `firefox-*`, `get-webloc-url`, `icns-to-png`, `list-mac-apps`, `metadate`, `new-webloc`, `recreate-iso`, `safari-webapp-cache-clean`, `safaritabs-snapshot`, `setfiledate`, `setfile-create-date`, `creationdate`)
 
 - **bmaptool-sd** [sh, none]: Run bmaptool against macOS internal SD card reader.
 - **bin2iso** [sh, none]: Convert .bin/.cue or .toc to ISO via bchunk.
@@ -238,6 +238,7 @@
 - **osx-reset-launchpad** [sh, none]: Reset Launchpad layout and restart Dock.
 - **recreate-iso** [python, argparse]: Recreate ISO from extracted contents preserving metadata.
 - **safari-webapp-cache-clean** [bash, -h]: Clean Safari web app caches. **DESTRUCTIVE**.
+- **safaritabs-snapshot** [python, argparse]: Read-only snapshot of Safari tab groups from `SafariTabs.db` in sidebar order, as Markdown (default) or JSON; `-- Name --` groups become section headings; `--last-viewed` adds dates.
 - **setfile-create-date** [python, -h]: Set only file creation date from a unix timestamp, leaving modification date untouched.
 - **setfiledate** [bash, -h]: Set file dates from a unix timestamp argument.
 
