@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Snapshot Safari tab groups, in sidebar order, as Markdown or JSON.
+
+Reads SafariTabs.db read-only. Groups are ordered by the sortValue stored in
+each group's sync_data blob, which is the sidebar order. A group titled like
+"— Name —" is treated as a section header and the groups below it are nested
+under it. Blank-title groups with no tabs (spacers) are skipped.
+"""
+
+import argparse
+import json
+import plistlib
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_DB = (
+    Path.home()
+    / "Library/Containers/com.apple.Safari/Data/Library/Safari/SafariTabs.db"
+)
+INVISIBLE = "\u200e\u200f\u200b\u2060\ufeff"
+SECTION_RE = re.compile(r"^[—–-]+\s+(.*?)\s+[—–-]+$")
+PLACEHOLDER_PREFIXES = ("favorites://", "topsites://")
+
+
+def clean_title(title):
+    title = re.sub(r"\s+", " ", (title or "").translate({ord(c): None for c in INVISIBLE}))
+    return title.strip()
+
+
+def load_plist(blob):
+    try:
+        return plistlib.loads(blob) if blob else {}
+    except (plistlib.InvalidFileException, ValueError):
+        return {}
+
+
+def sort_value(blob):
+    """Return the group's sidebar sortValue, or None if it can't be decoded."""
+    try:
+        plist = plistlib.loads(blob)
+        objs = plist["$objects"]
+        root = objs[plist["$top"]["root"].data]
+        entries = objs[objs[root["Position"].data]["sortValues"].data]["NS.objects"]
+        return min(objs[uid.data]["sortValue"] for uid in entries)
+    except (plistlib.InvalidFileException, ValueError, LookupError, TypeError, AttributeError):
+        return None
+
+
+def is_placeholder(title, url):
+    return (
+        not url
+        or url == "about:blank"
+        or url.startswith(PLACEHOLDER_PREFIXES)
+        or title == "Start Page"
+    )
+
+
+def read_groups(db_path):
+    uri = f"file:{db_path}?mode=ro"
+    con = sqlite3.connect(uri, uri=True)
+    groups = {}
+    query = (
+        "SELECT id, title, sync_data FROM bookmarks "
+        "WHERE type = 1 AND parent = 0 AND subtype = 0"
+    )
+    for gid, title, sync_data in con.execute(query):
+        groups[gid] = {
+            "id": gid,
+            "title": clean_title(title),
+            "sort": sort_value(sync_data),
+            "tabs": [],
+        }
+    query = (
+        "SELECT parent, title, url, extra_attributes FROM bookmarks "
+        "WHERE type = 0 ORDER BY parent, order_index, id"
+    )
+    for parent, title, url, extra in con.execute(query):
+        if parent not in groups or is_placeholder(title, url):
+            continue
+        viewed = load_plist(extra).get("DateLastViewed")
+        if isinstance(viewed, datetime):
+            viewed = viewed.replace(tzinfo=timezone.utc)
+        groups[parent]["tabs"].append(
+            {"title": clean_title(title), "url": url, "last_viewed": viewed}
+        )
+    con.close()
+    ordered = sorted(
+        groups.values(),
+        key=lambda g: (g["sort"] is None, g["sort"] or 0, g["id"]),
+    )
+    return ordered
+
+
+def build_sections(groups):
+    """Nest groups under their preceding "— Name —" header group."""
+    sections = [{"title": None, "tabs": [], "groups": []}]
+    for group in groups:
+        match = SECTION_RE.match(group["title"])
+        if match:
+            sections.append(
+                {"title": match.group(1), "tabs": group["tabs"], "groups": []}
+            )
+        elif group["title"] or group["tabs"]:
+            sections[-1]["groups"].append(group)
+    return [s for s in sections if s["title"] or s["groups"]]
+
+
+def latest_viewed(tabs):
+    dates = [t["last_viewed"] for t in tabs if t["last_viewed"]]
+    return max(dates) if dates else None
+
+
+def md_label(text):
+    return re.sub(r"([\\\[\]])", r"\\\1", text)
+
+
+def md_url(url):
+    return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+
+
+def md_tab(tab, show_viewed):
+    label = md_label(tab["title"] or tab["url"])
+    line = f"- [{label}]({md_url(tab['url'])})"
+    if show_viewed and tab["last_viewed"]:
+        line += f" (last viewed {tab['last_viewed'].date().isoformat()})"
+    return line
+
+
+def render_markdown(sections, show_viewed):
+    lines = ["# Safari tab groups", ""]
+    for section in sections:
+        lines.append(f"## {section['title'] or 'Unsectioned'}")
+        lines.append("")
+        if section["tabs"]:
+            lines.extend(md_tab(t, show_viewed) for t in section["tabs"])
+            lines.append("")
+        for group in section["groups"]:
+            heading = f"### {group['title'] or '(untitled)'}"
+            newest = latest_viewed(group["tabs"]) if show_viewed else None
+            if newest:
+                heading += f" (last viewed {newest.date().isoformat()})"
+            lines.append(heading)
+            lines.append("")
+            lines.extend(md_tab(t, show_viewed) for t in group["tabs"])
+            lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def render_json(sections, show_viewed):
+    def tab_json(tab):
+        out = {"title": tab["title"], "url": tab["url"]}
+        if show_viewed:
+            viewed = tab["last_viewed"]
+            out["last_viewed"] = viewed.isoformat() if viewed else None
+        return out
+
+    def group_json(group):
+        out = {"title": group["title"]}
+        if show_viewed:
+            newest = latest_viewed(group["tabs"])
+            out["last_viewed"] = newest.isoformat() if newest else None
+        out["tabs"] = [tab_json(t) for t in group["tabs"]]
+        return out
+
+    doc = {
+        "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sections": [
+            {
+                "title": s["title"],
+                "tabs": [tab_json(t) for t in s["tabs"]],
+                "groups": [
+                    group_json(g)
+                    for g in s["groups"]
+                ],
+            }
+            for s in sections
+        ],
+    }
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Snapshot Safari tab groups in sidebar order, with section headers "
+            "from '— Name —' groups. Reads SafariTabs.db read-only."
+        ),
+        epilog=(
+            "examples:\n"
+            "  safaritabs-snapshot -o tabs-$(date +%F).md\n"
+            "  safaritabs-snapshot -f json | jq '.sections[].title'\n"
+            "  safaritabs-snapshot --last-viewed"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-f",
+        "--format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="output format (default: markdown)",
+    )
+    parser.add_argument(
+        "-o", "--output", metavar="FILE", help="write to FILE instead of stdout"
+    )
+    parser.add_argument(
+        "--last-viewed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="include each tab's last-viewed date (default: off for markdown, on for json)",
+    )
+    parser.add_argument(
+        "--db", metavar="PATH", default=str(DEFAULT_DB), help="SafariTabs.db path"
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if not Path(args.db).is_file():
+        sys.exit(f"safaritabs-snapshot: database not found: {args.db}")
+    show_viewed = args.last_viewed
+    if show_viewed is None:
+        show_viewed = args.format == "json"
+    sections = build_sections(read_groups(args.db))
+    render = render_json if args.format == "json" else render_markdown
+    text = render(sections, show_viewed)
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    main()
