@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+#
+# record-gif - record an interactive terminal session as a fixed-size GIF.
+#
+# Usage: record-gif [options] OUTPUT.gif [AGG_ARGS..]
+#
+# Runs asciinema inside a private tmux server whose window has a fixed size,
+# so the recording does not depend on the size of the terminal it was started
+# from. Press Ctrl-D (or exit the command) to finish, and the recording is
+# converted to OUTPUT.gif with agg. Any AGG_ARGS are passed to agg, for
+# example --font-size 18 or --theme monokai.
+#
+# The terminal you start from should be at least COLS x ROWS, or you will
+# only see part of the recording area while it runs.
+#
+# Tools that are not installed (tmux, asciinema, agg, jq) are fetched from
+# nixpkgs.
+#
+# Examples:
+#     record-gif demo.gif
+#     record-gif -c 100 -r 30 demo.gif --font-size 18
+#     record-gif -k -x 'atuin search' demo.gif
+#
+# Options:
+#     -c COLS     Terminal columns (default: 92)
+#     -r ROWS     Terminal rows (default: 28)
+#     -x COMMAND  Record COMMAND instead of an interactive shell
+#     -k          Keep the asciinema recording next to the GIF, as .cast
+#     -f          Overwrite existing output files
+#     -n          Dry run, don't actually do anything
+#     -v          Increase verbosity, can be specified multiple times
+#     -q          Decrease verbosity, can be specified multiple times
+#     -h          Show this help message
+
+set -euo pipefail
+
+if [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+    echo "Error: Bash version 4.0 or higher is required." >&2
+    exit 1
+fi
+
+cols=92
+rows=28
+command=
+keep_cast=0
+force=0
+dry_run=0
+verbosity=0
+out=
+agg_args=()
+scriptname=${BASH_SOURCE[0]##*/}
+tmpdir=
+sock=
+conf=
+cast=
+tmux_bin=
+asciinema_bin=
+agg_bin=
+jq_bin=
+
+usage() {
+    sed -n '/^# Usage:/,/^# *-h /p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+process_arguments() {
+    local opt
+
+    while getopts ":c:r:x:kfnvqh" opt; do
+        case "$opt" in
+            c)
+                cols=$OPTARG
+                ;;
+            r)
+                rows=$OPTARG
+                ;;
+            x)
+                command=$OPTARG
+                ;;
+            k)
+                keep_cast=1
+                ;;
+            f)
+                force=1
+                ;;
+            n)
+                dry_run=1
+                ;;
+            v)
+                verbosity=$((verbosity + 1))
+                ;;
+            q)
+                verbosity=$((verbosity - 1))
+                ;;
+            h)
+                usage
+                exit 0
+                ;;
+            :)
+                echo "Option -$OPTARG requires an argument" >&2
+                usage >&2
+                exit 1
+                ;;
+            \?)
+                echo "Unknown option: -$OPTARG" >&2
+                usage >&2
+                exit 1
+                ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+
+    if [ $# -lt 1 ]; then
+        usage >&2
+        exit 1
+    fi
+    out=$1
+    shift
+    agg_args=("$@")
+}
+
+msg() {
+    fmt="$1"
+    if [ $# -gt 1 ]; then
+        shift
+    fi
+    # shellcheck disable=SC2059
+    printf -- "$fmt\n" "$@" >&2
+}
+
+msg_color() {
+    local color=$1
+    shift
+    local msg=$1
+    shift
+    # shellcheck disable=SC2059
+    if [ -n "${NO_COLOR:-}" ] || { [ -z "${COLOR:-}" ] && ! [ -t 2 ]; }; then
+        printf -- "${msg}\n" "$@" >&2
+        return
+    else
+        printf -- "\033[${color}m${msg}\033[0m\n" "$@" >&2
+    fi
+}
+
+msg_yellow() {
+    msg_color '33' "$@"
+}
+
+msg_red() {
+    msg_color '31' "$@"
+}
+
+msg_info() {
+    if [ "$verbosity" -ge 0 ]; then
+        msg "$@"
+    fi
+}
+
+msg_verbose() {
+    if [ "$verbosity" -gt 0 ]; then
+        msg_yellow "$@"
+    fi
+}
+
+msg_debug() {
+    if [ "$verbosity" -gt 1 ]; then
+        msg "$@"
+    fi
+}
+
+die() {
+    msg_red "$@"
+    exit 1
+}
+
+printcmd() {
+    local line
+
+    line=$(printf '%q ' "$@")
+    printf '%s' "${line% }"
+}
+
+run() {
+    if [ "$dry_run" -eq 1 ] || [ "$verbosity" -gt 0 ]; then
+        msg '❯ %s' "$(printcmd "$@")"
+    fi
+    if [ "$dry_run" -eq 0 ]; then
+        "$@" || return $?
+    fi
+}
+
+cleanup() {
+    local -a pane_pids=()
+
+    if [ -n "$tmux_bin" ] && [ "$dry_run" -eq 0 ]; then
+        mapfile -t pane_pids < <(
+            "$tmux_bin" -L "$sock" list-panes -a -F '#{pane_pid}' 2>/dev/null || true
+        )
+        "$tmux_bin" -L "$sock" kill-server >/dev/null 2>&1 || true
+        # After kill-server, asciinema survives both the pane's SIGHUP and a
+        # SIGTERM (observed with asciinema 3.2.0) and keeps its shell
+        # running, orphaned. SIGKILL is fine here: the recording is being
+        # discarded, and the shell exits once asciinema's pty closes.
+        if [ "${#pane_pids[@]}" -gt 0 ]; then
+            kill -KILL "${pane_pids[@]}" >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -rf "$tmpdir"
+}
+
+validate_arguments() {
+    local outdir
+    local keep_path
+
+    case "$cols" in
+        '' | *[!0-9]* | 0*)
+            die '%s: -c must be a positive whole number' "$scriptname"
+            ;;
+    esac
+    case "$rows" in
+        '' | *[!0-9]* | 0*)
+            die '%s: -r must be a positive whole number' "$scriptname"
+            ;;
+    esac
+
+    outdir=$(dirname -- "$out")
+    if ! [ -d "$outdir" ]; then
+        die '%s: output directory does not exist: %s' "$scriptname" "$outdir"
+    fi
+    if [ -e "$out" ] && [ "$force" -eq 0 ]; then
+        die '%s: %s already exists (use -f to overwrite)' "$scriptname" "$out"
+    fi
+
+    keep_path="${out%.gif}.cast"
+    if [ "$keep_cast" -eq 1 ] && [ -e "$keep_path" ] && [ "$force" -eq 0 ]; then
+        die '%s: %s already exists (use -f to overwrite)' "$scriptname" "$keep_path"
+    fi
+
+    if [ "$dry_run" -eq 0 ] && ! [ -t 0 ]; then
+        die '%s: stdin is not a terminal; recording is interactive' "$scriptname"
+    fi
+}
+
+warn_if_terminal_small() {
+    local term_cols
+    local term_rows
+
+    # stty reads the size from stdin, which validate_arguments checked is a
+    # terminal; tput would look at stdout, which is a pipe inside $(...).
+    read -r term_rows term_cols < <(stty size 2>/dev/null || echo '0 0')
+    if [ "${term_cols:-0}" -eq 0 ] || [ "${term_rows:-0}" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$term_cols" -lt "$cols" ] || [ "$term_rows" -lt "$rows" ]; then
+        msg_yellow 'Warning: this terminal is %sx%s, smaller than the %sx%s recording area; part of it will be hidden' \
+            "$term_cols" "$term_rows" "$cols" "$rows"
+    fi
+}
+
+resolve_tool() {
+    local name=$1
+    local pkg=$2
+    local path
+    local outpaths
+    local p
+
+    if path=$(command -v "$name"); then
+        msg_debug 'Using %s' "$path"
+        printf '%s\n' "$path"
+        return 0
+    fi
+
+    if ! command -v nix >/dev/null; then
+        die '%s: %s not found and nix is not available to fetch it' "$scriptname" "$name"
+    fi
+
+    if [ "$dry_run" -eq 1 ]; then
+        printf '<nixpkgs#%s>/bin/%s\n' "$pkg" "$name"
+        return 0
+    fi
+
+    msg_info '%s not found, fetching nixpkgs#%s' "$name" "$pkg"
+    outpaths=$(nix build --no-link --print-out-paths "nixpkgs#$pkg") ||
+        die '%s: failed to build nixpkgs#%s' "$scriptname" "$pkg"
+    while IFS= read -r p; do
+        if [ -x "$p/bin/$name" ]; then
+            printf '%s\n' "$p/bin/$name"
+            return 0
+        fi
+    done <<<"$outpaths"
+    die '%s: nixpkgs#%s provides no bin/%s' "$scriptname" "$pkg" "$name"
+}
+
+write_tmux_conf() {
+    local term=screen-256color
+
+    if infocmp tmux-256color >/dev/null 2>&1; then
+        term=tmux-256color
+    fi
+
+    # window-size manual keeps the window at default-size when a larger
+    # client attaches; without it tmux resizes the window to the client.
+    cat >"$conf" <<EOF
+set -g default-terminal $term
+set -g default-size ${cols}x${rows}
+set -g window-size manual
+set -g status off
+set -g escape-time 0
+set-environment -g COLORTERM truecolor
+EOF
+}
+
+record() {
+    local ret=0
+    local -a tmux_base=(env -u TMUX "$tmux_bin" -L "$sock" -f "$conf")
+    local -a rec_cmd=("$asciinema_bin" rec)
+
+    if [ -n "$command" ]; then
+        rec_cmd+=(-c "$command")
+    fi
+    rec_cmd+=("$cast")
+
+    warn_if_terminal_small
+    msg_info 'Recording %sx%s. Press Ctrl-D or exit to finish.' "$cols" "$rows"
+
+    run "${tmux_base[@]}" new-session -d -s rec -x "$cols" -y "$rows" "${rec_cmd[@]}"
+    run "${tmux_base[@]}" attach-session -t rec || ret=$?
+
+    if [ "$dry_run" -eq 1 ]; then
+        return 0
+    fi
+    if "${tmux_base[@]}" has-session -t rec >/dev/null 2>&1; then
+        die '%s: aborted, the tmux session was detached before the recording finished' "$scriptname"
+    fi
+    if [ "$ret" -ne 0 ]; then
+        die '%s: tmux attach failed with exit code %s' "$scriptname" "$ret"
+    fi
+    if ! [ -s "$cast" ]; then
+        die '%s: no recording was produced' "$scriptname"
+    fi
+}
+
+verify_recording_size() {
+    local got_cols
+    local got_rows
+
+    if [ "$dry_run" -eq 1 ]; then
+        return 0
+    fi
+
+    # asciicast v3 stores the size under .term, v2 as width/height.
+    read -r got_cols got_rows < <(
+        head -n 1 "$cast" |
+            "$jq_bin" -r '[(.term.cols // .width), (.term.rows // .height)] | @tsv'
+    )
+    msg_verbose 'Recorded size: %sx%s' "$got_cols" "$got_rows"
+    if [ "$got_cols" != "$cols" ] || [ "$got_rows" != "$rows" ]; then
+        msg_yellow 'Warning: recording is %sx%s, expected %sx%s' \
+            "$got_cols" "$got_rows" "$cols" "$rows"
+    fi
+}
+
+convert() {
+    local ret=0
+
+    run "$agg_bin" ${agg_args[@]+"${agg_args[@]}"} "$cast" "$out.part" || ret=$?
+    if [ "$ret" -ne 0 ]; then
+        rm -f "$out.part"
+        die '%s: agg failed with exit code %s' "$scriptname" "$ret"
+    fi
+    run mv -f -- "$out.part" "$out"
+
+    if [ "$keep_cast" -eq 1 ]; then
+        run cp -- "$cast" "${out%.gif}.cast"
+    fi
+    if [ "$dry_run" -eq 0 ]; then
+        msg_info 'Wrote %s' "$out"
+    fi
+}
+
+main() {
+    process_arguments "$@"
+    validate_arguments
+
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$scriptname.XXXXXX")
+    trap cleanup EXIT
+    sock="$scriptname-$$"
+    conf="$tmpdir/tmux.conf"
+    cast="$tmpdir/session.cast"
+
+    tmux_bin=$(resolve_tool tmux tmux)
+    asciinema_bin=$(resolve_tool asciinema asciinema)
+    agg_bin=$(resolve_tool agg asciinema-agg)
+    jq_bin=$(resolve_tool jq jq)
+
+    write_tmux_conf
+    record
+    verify_recording_size
+    convert
+}
+
+main "$@"
