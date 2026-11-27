@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Convert WebVTT to Markdown paragraphs with periodic timestamps.
+
+Handles speaker voice tags (<v Name>), YouTube rolling captions (lines
+repeated across consecutive cues), and ">>" speaker-change markers.
+"""
+import argparse
+import html
+import re
+import sys
+
+CUE_TIME = re.compile(
+    r"^(?:(\d+):)?(\d{2}):(\d{2})\.\d{3}\s+-->\s+(?:(?:\d+:)?\d{2}:\d{2}\.\d{3})"
+)
+VOICE = re.compile(r"<v(?:\s+([^>]*))?>")
+
+
+def parse_cues(stream):
+    """Yield (start_seconds, speaker, [lines]) per cue."""
+    block = []
+    for raw in list(stream) + ["\n"]:
+        line = raw.rstrip("\n")
+        if line.strip():
+            block.append(line)
+            continue
+        cue = parse_block(block)
+        block = []
+        if cue:
+            yield cue
+
+
+def parse_block(block):
+    for i, line in enumerate(block):
+        m = CUE_TIME.match(line)
+        if m:
+            h, mi, s = (int(g or 0) for g in m.groups())
+            body = block[i + 1:]
+            break
+    else:
+        return None
+    speaker = None
+    lines = []
+    for text in body:
+        v = VOICE.search(text)
+        if v and v.group(1):
+            speaker = v.group(1).strip()
+        text = re.sub(r"<[^>]+>", "", text)
+        text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+        if text:
+            lines.append(text)
+    return (h * 3600 + mi * 60 + s, speaker, lines)
+
+
+def new_lines(cues):
+    """Drop lines already shown in the previous cue (rolling captions)."""
+    prev = []
+    for start, speaker, lines in cues:
+        fresh = [line for line in lines if line not in prev]
+        if lines:
+            prev = lines
+        for line in fresh:
+            yield start, speaker, line
+
+
+def stamp(seconds):
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+SENTENCE_END = re.compile(r"[.?!][\"')\]]*\s+(?=\S)")
+
+
+def paragraphs(lines, interval):
+    """Group lines into paragraphs, breaking only at sentence ends once a
+    paragraph is older than interval (hard cap at twice interval)."""
+    cur = None
+
+    def start_new(start, speaker, text):
+        return {"start": start, "speaker": speaker, "text": [text] if text else []}
+
+    for start, speaker, text in lines:
+        marker = text.startswith(">>")
+        text = text.lstrip("> ").strip()
+        if not text:
+            continue
+        if cur is None:
+            cur = start_new(start, speaker, text)
+            continue
+        age = start - cur["start"]
+        prev_ends = cur["text"][-1].endswith((".", "?", "!"))
+        if marker or speaker != cur["speaker"] or age >= 2 * interval \
+                or (age >= interval and prev_ends):
+            yield cur
+            cur = start_new(start, speaker, text)
+            continue
+        m = SENTENCE_END.search(text) if age >= interval else None
+        if m:
+            cur["text"].append(text[:m.end()].strip())
+            yield cur
+            cur = start_new(start, speaker, text[m.end():].strip())
+            continue
+        cur["text"].append(text)
+    if cur and cur["text"]:
+        yield cur
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("file", nargs="?", help="input .vtt (default: stdin)")
+    ap.add_argument("-i", "--interval", type=int, default=60,
+                    help="max seconds per timestamped paragraph (default: 60)")
+    args = ap.parse_args()
+    src = open(args.file, encoding="utf-8") if args.file else sys.stdin
+    for p in paragraphs(new_lines(parse_cues(src)), args.interval):
+        who = f" {p['speaker']}:" if p["speaker"] else ""
+        print(f"**[{stamp(p['start'])}]{who}** {' '.join(p['text'])}\n")
+
+
+if __name__ == "__main__":
+    main()
